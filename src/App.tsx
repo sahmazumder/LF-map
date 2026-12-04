@@ -1,14 +1,34 @@
-import { useMemo, useRef, useState } from "react";
-import { vendors as initialVendors, type Vendor } from "./data";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { vendors as baseVendors, type Vendor } from "./data";
+import { cityPoint, distanceMi, isLocal, office, pinLocation } from "./mapData";
+
+/**
+ * In a New request, Local and Other are measured from the project site: Local = a coverage area that includes the site.
+ * Each row's location becomes the sub's coverage location nearest the site and its distance from the site.
+ */
+function placeForSite(vendor: Vendor): Vendor {
+  if (office.kind !== "site") return vendor;
+  const miles = (value: number) => `${Math.round(value).toLocaleString("en-US")} mi`;
+  const pin = pinLocation(vendor.id);
+  if (pin) return { ...vendor, segment: isLocal(vendor.id) ? "local" : "other", location: `${pin.city}, ${pin.state} · ${miles(distanceMi(office, pin))}` };
+  const city = vendor.location.split(" · ")[0];
+  const point = cityPoint(city);
+  return { ...vendor, segment: "other", location: point ? `${city} · ${miles(distanceMi(office, point))}` : city };
+}
 import {
   Button,
   Checkbox,
   Icon,
-  SearchField,
+
   SegmentedControl,
-  SelectField,
 } from "./ui";
 import { MapView, mapToggleIcons } from "./MapView";
+import { ProfilePanel } from "./Profile";
+import { BatchFooter, useBatches } from "./batches";
+import { SortMenu, sortVendors, type SortKey } from "./Sort";
+import { SignalBadge } from "./Signal";
+import { SearchBox, matchesSearch, searchKey, searchLabel, type AppliedSearch } from "./Search";
+import { FilterBar, NO_FILTERS, hasFilters, matchesFilters, type Filters } from "./Filters";
 
 const assets = "/assets";
 const icons = {
@@ -33,15 +53,6 @@ const icons = {
   travels: `${assets}/ebcd4.svg`,
 };
 
-const filters = [
-  ["Relationship", icons.relationship],
-  ["Coverage", icons.coverage],
-  ["Talent pool", icons.talent],
-  ["First time fix", icons.fix],
-  ["Time to quote", icons.time],
-  ["Cost", icons.cost],
-];
-
 function JobsPill({ jobs }: { jobs: Vendor["jobs"] }) {
   return (
     <div className="jobs-pill">
@@ -60,11 +71,13 @@ function VendorRow({
   selected,
   onSelect,
   onFavorite,
+  onProfile,
 }: {
   vendor: Vendor;
   selected: boolean;
   onSelect: () => void;
   onFavorite: () => void;
+  onProfile: () => void;
 }) {
   return (
     <article className={selected ? "vendor-row is-selected" : "vendor-row"}>
@@ -77,18 +90,11 @@ function VendorRow({
         <span className={`avatar avatar--${vendor.avatar}`}>{vendor.initials}</span>
         <div className="vendor-identity__copy">
           <div className="vendor-name">
-            <span>{vendor.name}</span>
-            {vendor.signal ? (
-              <Icon
-                className="signal"
-                src={vendor.signal === "travels" ? icons.travels : icons.nationwide}
-                alt={vendor.signal}
-              />
-            ) : null}
+            <button type="button" className="vendor-name__link" onClick={onProfile}>{vendor.name}</button>
+            <SignalBadge vendor={vendor} />
           </div>
           <div className="vendor-meta">
             <span><Icon src={icons.location} />{vendor.location}</span>
-            <span><Icon src={icons.people} />{vendor.w2} W-2</span>
           </div>
         </div>
       </div>
@@ -99,6 +105,10 @@ function VendorRow({
       <div className="stat jobs-stat">
         <span className="stat__label">JOBS WITH</span>
         <JobsPill jobs={vendor.jobs} />
+      </div>
+      <div className="stat">
+        <span className="stat__label">W-2 TECHS</span>
+        <span className="stat__value">{vendor.w2}</span>
       </div>
       <div className="stat">
         <span className="stat__label stat__label--icon">TIME TO QUOTE <Icon src={icons.info} /></span>
@@ -120,38 +130,68 @@ function VendorRow({
   );
 }
 
-function App() {
+type AppProps = {
+  onClose?: () => void;
+  /** Drawer use (New request step 2): title, preselected subs and the submit button. */
+  title?: string;
+  initialSelected?: string[];
+  submitLabel?: string;
+  onSubmit?: (ids: string[]) => void;
+  /** New request: the Location typed in step 1, when it couldn't be placed on the map (Local then uses your office). */
+  unplacedSite?: string;
+};
+
+function App({ onClose, title = "Subcontractors", initialSelected = [], submitLabel = "Create Request", onSubmit, unplacedSite }: AppProps) {
+  const initialVendors = useMemo(() => baseVendors.map(placeForSite), []);
   const [view, setView] = useState<"list" | "map">(
     () => (sessionStorage.getItem("subcontractor-view") === "map" ? "map" : "list"),
   );
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState<AppliedSearch | null>(null);
   const [tab, setTab] = useState<"all" | "favorites">("all");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const [sort, setSort] = useState<SortKey>("recommended");
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(initialSelected));
   const [favorites, setFavorites] = useState(
     () => new Set(initialVendors.filter((vendor) => vendor.favorite).map((vendor) => vendor.id)),
   );
+  const [profileId, setProfileId] = useState<string | null>(null);
   const localRef = useRef<HTMLElement>(null);
   const otherRef = useRef<HTMLElement>(null);
 
-  const allVendors = initialVendors.map((vendor) => ({
+  const allVendors = useMemo(() => initialVendors.map((vendor) => ({
     ...vendor,
     favorite: favorites.has(vendor.id),
-  }));
+  })), [favorites]);
 
   const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase();
     return allVendors.filter((vendor) => {
       const matchesTab = tab === "all" || vendor.favorite;
-      const matchesSearch =
-        !query ||
-        vendor.name.toLowerCase().includes(query) ||
-        vendor.location.toLowerCase().includes(query);
-      return matchesTab && matchesSearch;
+      return matchesTab && matchesSearch(vendor, search) && matchesFilters(vendor, filters);
     });
-  }, [allVendors, search, tab]);
+  }, [allVendors, search, tab, filters]);
+  const tabTotal = tab === "all" ? allVendors.length : allVendors.filter((vendor) => vendor.favorite).length;
 
-  const local = filtered.filter((vendor) => vendor.segment === "local");
-  const other = filtered.filter((vendor) => vendor.segment === "other");
+  // Sorting orders subs inside each segment; Local stays above Other.
+  const local = useMemo(() => sortVendors(filtered.filter((vendor) => vendor.segment === "local"), sort), [filtered, sort]);
+  const other = useMemo(() => sortVendors(filtered.filter((vendor) => vendor.segment === "other"), sort), [filtered, sort]);
+  // Recommended keeps Local and Other apart; any other sort is one combined list in that order.
+  const segmented = sort === "recommended";
+  const allSorted = useMemo(() => sortVendors(filtered, sort), [filtered, sort]);
+  const mapVendors = useMemo(() => segmented ? [...local, ...other] : allSorted, [segmented, local, other, allSorted]);
+  // List view: each segment shows 10, then loads 10 more as you scroll; search or tab changes start over.
+  const resetKey = `${searchKey(search)}|${tab}|${view}|${JSON.stringify(filters)}|${sort}`;
+  const localBatch = useBatches(local.length, resetKey);
+  const otherBatch = useBatches(other.length, resetKey);
+  const allBatch = useBatches(allSorted.length, resetKey);
+  const [mapShown, setMapShown] = useState(0);
+  // List view: LOCAL and OTHER collapse and expand from their headers.
+  const [collapsed, setCollapsed] = useState({ local: false, other: false });
+  const toggleSection = (section: "local" | "other") => setCollapsed((current) => ({ ...current, [section]: !current[section] }));
+  const jumpTo = (section: "local" | "other") => {
+    setCollapsed((current) => ({ ...current, [section]: false }));
+    requestAnimationFrame(() => (section === "local" ? localRef : otherRef).current?.scrollIntoView({ behavior: "smooth" }));
+  };
+  const shownCount = filtered.length === 0 ? 0 : view === "map" ? mapShown : segmented ? localBatch.shown + otherBatch.shown : allBatch.shown;
 
   const toggleSelected = (id: string) => {
     setSelected((current) => {
@@ -169,6 +209,9 @@ function App() {
     });
   };
 
+  const profileVendor = allVendors.find((vendor) => vendor.id === profileId) ?? null;
+  const closeProfile = useCallback(() => setProfileId(null), []);
+
   const changeView = (nextView: string) => {
     const normalized = nextView.toLowerCase() === "map" ? "map" : "list";
     setView(normalized);
@@ -176,26 +219,21 @@ function App() {
   };
 
   return (
-    <main className="app-shell">
+    <main className={view === "map" ? "app-shell app-shell--map" : "app-shell"}>
       <header className="page-header">
-        <span className="page-title">Subcontractors</span>
-        <Button variant="icon" aria-label="Close">
+        <span className="page-title">{title}</span>
+        <Button variant="icon" aria-label="Close" onClick={onClose}>
           <Icon src={icons.close} />
         </Button>
       </header>
+      {office.kind !== "site" && unplacedSite ? (
+        <div className="site-banner site-banner--warn"><Icon src={icons.location} />We couldn’t place “{unplacedSite}” on the map, so Local and Other use your office for now.</div>
+      ) : null}
 
       <section className="filters-header" aria-label="Search and tabs">
         <div className="search-row">
-          <SearchField
-            icon={icons.search}
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search by sub name or location"
-            aria-label="Search by subcontractor name or location"
-          />
-          <SelectField arrow={icons.arrow} aria-label="Sort subcontractors">
-            <option>Recommended</option>
-          </SelectField>
+          <SearchBox vendors={allVendors} applied={search} onApply={setSearch} />
+          <SortMenu value={sort} onChange={setSort} arrow={icons.arrow} />
         </div>
         <div className="tabs" role="tablist">
           <Button
@@ -219,14 +257,7 @@ function App() {
 
       <section className="content">
         <div className="content-top">
-          <div className="filter-bar">
-            {filters.map(([label, icon]) => (
-              <Button variant="chip" key={label}>
-                <Icon src={icon} />
-                <span>{label}:</span> <strong>Any</strong>
-              </Button>
-            ))}
-          </div>
+          <FilterBar filters={filters} onChange={setFilters} />
           <SegmentedControl
             items={[
               { label: "List", icon: mapToggleIcons.list, active: view === "list" },
@@ -236,65 +267,121 @@ function App() {
           />
           <div className="results-row">
             <span>
-              Showing {filtered.length} of {initialVendors.length} subcontractors · {selected.size} selected
+              {search?.kind === "location"
+                ? <>Showing {shownCount}{shownCount < filtered.length ? ` of ${filtered.length}` : ""} subcontractors in {search.label}</>
+                : <>Showing {shownCount} of {tabTotal} subcontractors{search ? <> matching “{searchLabel(search)}”</> : null}</>}
+              {" "}· {selected.size} selected
             </span>
-            <div className="jump-links">
-              <Button variant="jump" onClick={() => localRef.current?.scrollIntoView({ behavior: "smooth" })}>
+            {segmented ? <div className="jump-links">
+              {local.length ? <Button variant="jump" onClick={() => jumpTo("local")}>
                 Local ({local.length})
-              </Button>
-              <Button variant="jump" onClick={() => otherRef.current?.scrollIntoView({ behavior: "smooth" })}>
+              </Button> : null}
+              {other.length ? <Button variant="jump" onClick={() => jumpTo("other")}>
                 Other ({other.length})
-              </Button>
-            </div>
+              </Button> : null}
+            </div> : null}
           </div>
         </div>
 
-        {view === "map" ? (
+        {view === "map" && filtered.length > 0 ? (
           <MapView
-            vendors={filtered}
+            vendors={mapVendors}
             selected={selected}
             onSelect={toggleSelected}
             onFavorite={toggleFavorite}
+            onViewProfile={setProfileId}
+            resetKey={resetKey}
+            onShown={setMapShown}
+            segmented={segmented}
           />
+        ) : <div className="list-scroll">
+        {filtered.length === 0 ? (
+          <div className="empty-state">
+            {search && !hasFilters(filters) ? <>
+              <strong>No subcontractors match “{searchLabel(search)}”</strong>
+              <span>Try a different name, city or zip code</span>
+              <Button variant="jump" onClick={() => setSearch(null)}>Clear search</Button>
+            </> : <>
+              <strong>No subcontractors match {search ? "your search and filters" : "these filters"}</strong>
+              <span>Try removing a filter{search ? " or changing your search" : ""}.</span>
+              <span className="empty-state__actions">
+                {search ? <Button variant="jump" onClick={() => setSearch(null)}>Clear search</Button> : null}
+                {hasFilters(filters) ? <Button variant="jump" onClick={() => setFilters(NO_FILTERS)}>Reset filters</Button> : null}
+              </span>
+            </>}
+          </div>
+        ) : !segmented ? (
+          <section className="vendor-section">
+            <div className="vendor-list">
+              {allSorted.slice(0, allBatch.shown).map((vendor) => (
+                <VendorRow
+                  key={vendor.id}
+                  vendor={vendor}
+                  selected={selected.has(vendor.id)}
+                  onSelect={() => toggleSelected(vendor.id)}
+                  onFavorite={() => toggleFavorite(vendor.id)}
+                  onProfile={() => setProfileId(vendor.id)}
+                />
+              ))}
+            </div>
+            <BatchFooter batch={allBatch} />
+          </section>
         ) : (
           <>
-            <section className="vendor-section" ref={localRef}>
-              <div className="section-title"><Icon src={icons.sectionArrow} />LOCAL ({local.length})</div>
+            {local.length ? <section className="vendor-section" ref={localRef}>
+              <button type="button" className={`section-title section-toggle${collapsed.local ? " is-collapsed" : ""}`} aria-expanded={!collapsed.local} onClick={() => toggleSection("local")}>
+                <Icon src={icons.sectionArrow} />LOCAL ({local.length})
+              </button>
+              {collapsed.local ? null : <>
               <div className="vendor-list">
-                {local.map((vendor) => (
+                {local.slice(0, localBatch.shown).map((vendor) => (
                   <VendorRow
                     key={vendor.id}
                     vendor={vendor}
                     selected={selected.has(vendor.id)}
                     onSelect={() => toggleSelected(vendor.id)}
                     onFavorite={() => toggleFavorite(vendor.id)}
+                    onProfile={() => setProfileId(vendor.id)}
                   />
                 ))}
               </div>
-            </section>
+              <BatchFooter batch={localBatch} />
+              </>}
+            </section> : null}
 
-            <section className="vendor-section" ref={otherRef}>
-              <div className="section-title"><Icon src={icons.sectionArrow} />OTHER ({other.length})</div>
+            {other.length ? <section className="vendor-section" ref={otherRef}>
+              <button type="button" className={`section-title section-toggle${collapsed.other ? " is-collapsed" : ""}`} aria-expanded={!collapsed.other} onClick={() => toggleSection("other")}>
+                <Icon src={icons.sectionArrow} />OTHER ({other.length})
+              </button>
+              {collapsed.other ? null : <>
               <div className="vendor-list">
-                {other.map((vendor) => (
+                {other.slice(0, otherBatch.shown).map((vendor) => (
                   <VendorRow
                     key={vendor.id}
                     vendor={vendor}
                     selected={selected.has(vendor.id)}
                     onSelect={() => toggleSelected(vendor.id)}
                     onFavorite={() => toggleFavorite(vendor.id)}
+                    onProfile={() => setProfileId(vendor.id)}
                   />
                 ))}
               </div>
-            </section>
+              <BatchFooter batch={otherBatch} />
+              </>}
+            </section> : null}
           </>
         )}
+        </div>}
       </section>
 
+      {profileVendor ? (
+        <ProfilePanel vendor={profileVendor} onClose={closeProfile} />
+      ) : null}
+
       <footer className="action-bar">
-        <Button>Cancel</Button>
-        <Button variant="primary" disabled={selected.size === 0}>
-          Create Request
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="primary" disabled={selected.size === 0} onClick={() => onSubmit?.([...selected])}>
+          {submitLabel}
         </Button>
       </footer>
     </main>
