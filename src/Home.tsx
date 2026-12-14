@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import App from "./App";
 import { ICON, svg } from "./icons";
 import { NewRequest } from "./NewRequest";
+import { RequestDetail, loadRequestState, type RequestRow } from "./RequestDetail";
 
 /** Prototype home (Figma: Requests dashboard). "Browse subcontractors" opens the sub list as a full page modal. */
-const REQUESTS = [
-  { id: 5600, title: "Arena Audio Upgrade", job: 222, opp: 888, msg: "1 message", unread: false, who: "MI", color: "#13AEAC", status: "Change Order", tone: "orange", client: "Walmart", place: "Los Angeles, CA 90210", schedule: "Flexible schedule", po: 5618 },
+const REQUESTS: Array<RequestRow & { msg: string; unread: boolean; who: string; color: string }> = [
+  { id: 5600, title: "Arena Audio Upgrade", job: 222, opp: 888, msg: "1 message", unread: false, who: "MI", color: "#13AEAC", status: "Ready for Approval", tone: "orange", client: "Walmart", street: "1234 Elm St.", place: "Los Angeles, CA 90210", schedule: "Flexible schedule", po: 5618 },
   { id: 5601, title: "Conference Room AV", job: 258, opp: 628, msg: "6 new messages", unread: true, who: "SC", color: "#F16A22", status: "Quote Accepted", tone: "green", client: "Globex Industries", place: "Denver, CO 80203", schedule: "T/Th/F after 3PM only", po: 5742 },
   { id: 5602, title: "Lobby Digital Signage", job: 273, opp: 643, msg: "3 messages", unread: false, who: "JD", color: "#F16A22", status: "Quote Received", tone: "green", client: "Initech Systems", place: "Portland, OR 97205", schedule: "M/W/F after 6PM only", po: 5896 },
   { id: 5603, title: "Campus Security System", job: 286, opp: 659, msg: "5 new messages", unread: true, who: "AK", color: "#454E6E", status: "Ready for Approval", tone: "orange", client: "Soylent Corp", place: "Raleigh, NC 27601", schedule: "M/T/Th after 4PM only", po: 6031 },
@@ -18,8 +19,15 @@ const STATUS_TABS: Array<[string, number]> = [["All active", 55], ["Quote reques
 
 export default function Home() {
   const [browsing, setBrowsing] = useState(() => sessionStorage.getItem("browse-open") === "1");
-  const [page, setPage] = useState<"requests" | "new">(() => (sessionStorage.getItem("home-page") === "new" ? "new" : "requests"));
+  const [page, setPage] = useState<"requests" | "new" | "detail">(() => {
+    const saved = sessionStorage.getItem("home-page");
+    return saved === "new" || saved === "detail" ? saved : "requests";
+  });
+  const [openId, setOpenId] = useState<number | null>(() => Number(sessionStorage.getItem("home-request")) || null);
+  const openRow = REQUESTS.find((row) => row.id === openId);
   useEffect(() => { sessionStorage.setItem("home-page", page); window.scrollTo(0, 0); }, [page]);
+  useEffect(() => { sessionStorage.setItem("home-request", openId ? String(openId) : ""); }, [openId]);
+  const openRequest = (id: number) => (event: React.MouseEvent) => { event.preventDefault(); setOpenId(id); setPage("detail"); };
   useEffect(() => {
     sessionStorage.setItem("browse-open", browsing ? "1" : "0");
     document.body.style.overflow = browsing ? "hidden" : "";
@@ -49,7 +57,7 @@ export default function Home() {
           <button type="button" className="home-btn home-btn--primary" onClick={() => setPage("new")}>{svg(ICON.plus, 20)}New request</button>
           <span className="topnav__icon">{svg(ICON.gear)}</span>
         </header>
-        {page === "new" ? <NewRequest onExit={() => setPage("requests")} /> : <section className="home-body">
+        {page === "detail" && openRow ? <RequestDetail key={openRow.id} row={openRow} onBack={() => setPage("requests")} /> : page === "new" ? <NewRequest onExit={() => setPage("requests")} /> : <section className="home-body">
           <div className="home-toolbar">
             <div className="home-scopes">{["My Requests", "My Office", "My Company", "Inactive Requests"].map((scope, index) => <span key={scope} className={index === 0 ? "is-active" : ""}>{scope}</span>)}</div>
             <label className="home-search">{svg(ICON.search)}<input placeholder="Search by Request ID, Title, Client, PO..." aria-label="Search requests" /></label>
@@ -59,17 +67,20 @@ export default function Home() {
           <table className="home-table">
             <thead><tr><th>ID</th><th>Request</th><th>Message</th><th>Status</th><th>Client</th><th>Schedule</th><th>PO #</th></tr></thead>
             <tbody>
-              {REQUESTS.map((row) => (
+              {REQUESTS.map((row) => {
+                const approved = loadRequestState(row.id).approvedAt !== null;
+                return (
                 <tr key={row.id}>
-                  <td><a href="#" onClick={(event) => event.preventDefault()}>{row.id}</a></td>
-                  <td><a href="#" onClick={(event) => event.preventDefault()}>{row.title}</a><div className="home-ids"><span>Job ID: {row.job}</span><span>Opportunity ID: {row.opp}</span></div></td>
+                  <td><a href="#" onClick={openRequest(row.id)}>{row.id}</a></td>
+                  <td><a href="#" onClick={openRequest(row.id)}>{row.title}</a><div className="home-ids"><span>Job ID: {row.job}</span><span>Opportunity ID: {row.opp}</span></div></td>
                   <td><span className={row.unread ? "home-msg is-unread" : "home-msg"}>{row.msg}</span><div className="home-ago"><i style={{ background: row.color }}>{row.who}</i>· 21 hr ago</div></td>
-                  <td><span className={`home-status home-status--${row.tone}`}>{row.status}</span></td>
+                  <td>{approved ? <span className="home-status home-status--green">Approved</span> : <span className={`home-status home-status--${row.tone}`}>{row.status}</span>}</td>
                   <td><strong>{row.client}</strong><small>{row.place}</small></td>
                   <td>{row.schedule}</td>
                   <td>{row.po}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </section>}
